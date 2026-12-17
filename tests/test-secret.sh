@@ -63,6 +63,13 @@ ok "init warns the .env still holds values" 'grep -q "still holds the real value
 ok "init leaves the file when there is no terminal" '[ -f "$T/proj/.env" ]'
 ok "init's map runs" '(cd "$T/proj" && s run -- /bin/sh -c "[ \"\$OPENAI_API_KEY\" = sk-test-init-value-1234567890 ]")'
 
+# init never overwrites a key you already stored under the name it would use (security review, 2026-12-17)
+printf 'vercel-mine-1234567890' | s set vercel 2>/dev/null
+mkdir -p "$T/other"; printf 'VERCEL_TOKEN=vercel-theirs-0987654321\n' > "$T/other/.env"
+s init "$T/other" </dev/null 2>"$T/init2" >/dev/null
+ok "init keeps the existing vercel key" '[ "$(s get vercel)" = vercel-mine-1234567890 ]'
+ok "...and stores the new one under a project name" '[ "$(s get vercel/other)" = vercel-theirs-0987654321 ] && grep -q "vercel/other" "$T/other/.secrets.map"'
+
 # protect: only the access list is checked (reading a protected item would pop a macOS dialog)
 printf 'protect-me-1234567890' | s set t/prot 2>/dev/null
 s protect t/prot 2>/dev/null

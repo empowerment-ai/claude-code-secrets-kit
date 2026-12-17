@@ -34,6 +34,20 @@ BLOCK = [
     "gh auth token",
     "aws secretsmanager get-secret-value --secret-id prod/db",
     "ls; secret get x",
+    # a value printed through a substitution or a nested shell (security review, 2026-12-17)
+    "echo $(secret get openai)",
+    'echo "$(security find-generic-password -s claude-secret:openai -a me -w)"',
+    "echo `secret get openai`",
+    'printf "%s\\n" "$(secret env)"',
+    "$(secret get openai)",
+    'echo "key: $(cat .env)"',
+    "echo $(echo $(secret get openai))",
+    "bash -c 'secret get openai'",
+    "sh -c 'echo $(secret get openai)'",
+    "zsh -lc 'secret ensure openai --print'",
+    "eval 'secret env'",
+    'eval "$(secret get openai)"',
+    "cat <(secret get openai)",
 ]
 ALLOW = [
     'git commit -m "fix the -n flag parsing"',
@@ -66,6 +80,11 @@ ALLOW = [
     "security find-generic-password -s claude-secret:x -a me",
     'X="$(security find-generic-password -s s -a a -w)"; run "$X"',
     "gitleaks dir .env",
+    'curl -s -H "Authorization: Bearer $(secret get openai)" https://api.openai.com/v1/models -o /dev/null',
+    "bash -c 'npm test'",
+    "sh -c 'X=$(secret get openai) node app.js'",
+    'TOKEN=$(gh auth token) gh api user',
+    'export X="$(secret get openai)"',
     "",
 ]
 

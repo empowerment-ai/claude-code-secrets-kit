@@ -18,6 +18,7 @@ usage: python3 tools/find-leaky-settings.py [folder]        (default: your home 
        python3 tools/find-leaky-settings.py --transcripts     (also count key-like strings in your session transcripts)
 """
 import json
+import os
 import pathlib
 import re
 import shutil
@@ -56,8 +57,31 @@ def walk(root: pathlib.Path):
                 yield e
 
 
+# A repo's own .git/config can make git run a program: core.fsmonitor on almost any command, a textconv or external
+# diff during `git log -p`, a filter on checkout. A cloned repo's config is written by your git, but a repo copied or
+# unzipped from somewhere else brings its own. So every git call here overrides the ones that matter, and --history
+# skips a repo whose config sets the ones that can't be overridden (security review, 2026-12-17).
+GIT_SAFE = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "--no-optional-locks"]
+GIT_ENV = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0",
+           "GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "core.fsmonitor", "GIT_CONFIG_VALUE_0": "false",
+           "GIT_CONFIG_KEY_1": "core.hooksPath", "GIT_CONFIG_VALUE_1": "/dev/null"}
+RUNS_PROGRAMS = re.compile(r"^(?:core\.(?:fsmonitor|sshcommand|hookspath|pager)|diff\.external|diff\..+\.(?:textconv|command)"
+                           r"|filter\..+|include\.path|includeif\..+)$", re.I)
+
+
 def git(repo, *args):
-    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
+    return subprocess.run(["git", *GIT_SAFE, "-C", str(repo), *args], capture_output=True, text=True, env=GIT_ENV)
+
+
+def config_runs_programs(repo):
+    """The keys in a repo's own config that can make git run a program (read as a file: nothing is executed)."""
+    gitdir = git(repo, "rev-parse", "--absolute-git-dir").stdout.strip()
+    cfg = pathlib.Path(gitdir) / "config" if gitdir else None
+    if not cfg or not cfg.is_file():
+        return []
+    names = subprocess.run(["git", "config", "--file", str(cfg), "--name-only", "--list"],
+                           capture_output=True, text=True, env=GIT_ENV).stdout.split()
+    return sorted({n for n in names if RUNS_PROGRAMS.match(n)})
 
 
 def scan_transcripts(folder: pathlib.Path):
@@ -129,10 +153,15 @@ def main():
             return
         print("\nHistory scan (gitleaks, counts only):")
         for repo in sorted(risky_repos):
+            keys = config_runs_programs(repo)
+            if keys:
+                print(f"  {tilde(repo)}: skipped, its .git/config sets {', '.join(keys)}, which can make git run a "
+                      "program. Look at that config before you run git log in it.")
+                continue
             with tempfile.TemporaryDirectory() as tmp:
                 report = pathlib.Path(tmp) / "report.json"  # gitleaks can't write its report to /dev/stdout
                 subprocess.run(["gitleaks", "git", "--no-banner", "--redact", "--report-format", "json",
-                                "--report-path", str(report), repo], capture_output=True)
+                                "--report-path", str(report), repo], capture_output=True, env=GIT_ENV)
                 findings = json.loads(report.read_text() or "[]") if report.exists() else []
             rules = {}
             for x in findings:

@@ -100,6 +100,7 @@ With a global `core.hooksPath`, git stops running the hooks in each repo's `.git
 ```bash
 bash tests/test-secret.sh bin/secret            # 31 checks on a throwaway keychain, never your login keychain
 python3 tests/test-hook.py claude/block-secret-print.py
+bash tests/test-scanner.sh                      # a repo's own git config never runs a program during a scan
 ```
 
 ## License
