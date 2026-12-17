@@ -1,0 +1,2 @@
+# made-up test value in tests/test-secret.sh (commit d15b46e), not a real key; the test now builds it at run time
+d15b46e6f5cb5bcbdf6aa6b1721797c94e483473:tests/test-secret.sh:generic-api-key:68

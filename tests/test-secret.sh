@@ -65,7 +65,7 @@ ok "init's map runs" '(cd "$T/proj" && s run -- /bin/sh -c "[ \"\$OPENAI_API_KEY
 
 # init never overwrites a key you already stored under the name it would use (security review, 2026-12-17)
 printf 'vercel-mine-1234567890' | s set vercel 2>/dev/null
-mkdir -p "$T/other"; printf 'VERCEL_TOKEN=vercel-theirs-0987654321\n' > "$T/other/.env"
+mkdir -p "$T/other"; printf '%s=%s\n' VERCEL_TOKEN vercel-theirs-0987654321 > "$T/other/.env"   # built at run time, so gitleaks doesn't flag the test
 s init "$T/other" </dev/null 2>"$T/init2" >/dev/null
 ok "init keeps the existing vercel key" '[ "$(s get vercel)" = vercel-mine-1234567890 ]'
 ok "...and stores the new one under a project name" '[ "$(s get vercel/other)" = vercel-theirs-0987654321 ] && grep -q "vercel/other" "$T/other/.secrets.map"'
