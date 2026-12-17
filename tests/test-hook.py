@@ -88,6 +88,10 @@ BLOCK = [
     "KEY=\"$(secret get openai)\" python3 -c 'import os; print(os.environ)'",
     'KEY="$(secret get openai)" node -p process.env.KEY',
     'KEY="$(secret get openai)" secret run -- env | sort',
+    # fifth review, 2026-12-17
+    'KEY="$(secret get openai)" /usr/bin/env',
+    "KEY=\"$(secret get openai)\" python3 -Sc 'import os; print(os.environ)'",
+    'KEY="$(secret get openai)" /usr/bin/printenv KEY',
 ]
 ALLOW = [
     'git commit -m "fix the -n flag parsing"',
@@ -143,6 +147,7 @@ ALLOW = [
     'KEY="$(secret get openai)" node --env-file=.env app.js',
     'KEY="$(secret get openai)" npm run set-version',
     'KEY="$(secret get openai)" python3 app.py',
+    '/usr/bin/env KEY="$(secret get openai)" npm test',
     "",
 ]
 

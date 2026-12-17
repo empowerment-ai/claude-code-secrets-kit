@@ -86,8 +86,8 @@ def program_of(words):
     options; None when there is no program. Also says whether `env` was one of the wrappers."""
     i, ran_env = 0, False
     while i < len(words):
-        w = words[i]
-        if ASSIGN.match(w):
+        w = words[i].rsplit("/", 1)[-1]           # /usr/bin/env is env
+        if ASSIGN.match(words[i]):
             i += 1
         elif w in WRAPPERS:
             takes, ran_env, i = WRAPPERS[w], ran_env or w == "env", i + 1
@@ -124,9 +124,11 @@ def safe_capture(text: str, pos: int, end: int) -> bool:
     name = words[prog].rsplit("/", 1)[-1]
     if name in DECLARE:                    # export X=$(...)
         return sub > prog and bool(ASSIGN.match(words[sub]))
-    if sub < prog:                         # KEY=$(...) cmd: the key goes into cmd's environment, unless cmd shows it
-        tokens = {t for w in words[prog:] for t in w.split()}
-        inline = name in INLINE_CODE and tokens & {"-c", "-e", "-p", "-E", "--eval", "--print"}
+    if sub < prog:
+        # KEY=$(...) cmd hands cmd the key, the same as `secret run -e KEY=name -- cmd`: cmd is trusted with it, and the
+        # hook can't see what a program does inside. It only refuses the cases that are plainly about showing it.
+        tokens = {t.rsplit("/", 1)[-1] for w in words[prog:] for t in w.split()}
+        inline = name in INLINE_CODE and any(re.match(r"^(?:-[A-Za-z]*[cepE][A-Za-z]*|--eval|--print)$", t) for t in tokens)
         return name not in RUNS_TEXT and not inline and not (tokens & DUMPS_ENV)
     if sub == prog or "--debug" in words or (name in VERBOSE and any(VERBOSE[name].match(w) for w in words[prog:])):
         return False
