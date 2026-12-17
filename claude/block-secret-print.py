@@ -55,7 +55,17 @@ CREDENTIAL_FLAGS = {
 }
 # flags that make those tools print what they send
 VERBOSE = {"curl": re.compile(r"^(?:-[a-zA-Z]*v[a-zA-Z]*|--verbose|--trace.*|--libcurl.*)$"),
-           "wget": re.compile(r"^(?:-d|--debug)$")}
+           "wget": re.compile(r"^(?:-(?!n)[a-zA-Z]*d[a-zA-Z]*|--debug)$")}   # -qd too; -nd is "no directories"
+# options that take no value, so a credential flag right after one is really a flag (curl -d -H "$(...)" would make
+# -H the data and the key a URL, printed in curl's error). Anything else starting with - right before the flag: refused.
+NO_VALUE = {"curl": re.compile(r"^(?:-[sSLfiIkgGjJlnNOpqRZ0-9#]+|--(?:silent|show-error|location|fail|fail-with-body|"
+                               r"include|insecure|compressed|globoff|get|http1\.1|http2|no-progress-meter|remote-name|"
+                               r"remote-header-name|netrc|ipv4|ipv6|no-buffer|create-dirs|tlsv1\.[23]))$"),
+            "wget": re.compile(r"^(?:-[qcNS]+|-n[vc]|--quiet|--no-verbose|--continue|--no-check-certificate)$")}
+# programs that, given a key in their environment, run whatever text follows: KEY=$(...) bash -c '...' can print it
+RUNS_TEXT = {"sh", "bash", "zsh", "dash", "ksh", "fish", "eval", "source", "."}
+INLINE_CODE = {"python", "python3", "node", "ruby", "perl", "php", "deno", "bun", "osascript"}
+DUMPS_ENV = {"env", "printenv", "set", "export", "declare", "typeset", "compgen"}
 # words that run the command after them; the value is each one's options that take an argument
 WRAPPERS = {"command": set(), "builtin": set(), "nohup": set(), "time": {"-o", "-f"}, "exec": {"-a"},
             "sudo": {"-u", "-g", "-C", "-h", "-p", "-U", "-r", "-t", "-D"}, "doas": {"-u", "-C"},
@@ -114,14 +124,24 @@ def safe_capture(text: str, pos: int, end: int) -> bool:
     name = words[prog].rsplit("/", 1)[-1]
     if name in DECLARE:                    # export X=$(...)
         return sub > prog and bool(ASSIGN.match(words[sub]))
-    if sub < prog:                         # KEY=$(...) cmd: the key goes into cmd's environment, unless cmd dumps it
-        return "printenv" not in words[prog:] and words[-1] not in ("env", "set", "export")
+    if sub < prog:                         # KEY=$(...) cmd: the key goes into cmd's environment, unless cmd shows it
+        tokens = {t for w in words[prog:] for t in w.split()}
+        inline = name in INLINE_CODE and tokens & {"-c", "-e", "-p", "-E", "--eval", "--print"}
+        return name not in RUNS_TEXT and not inline and not (tokens & DUMPS_ENV)
     if sub == prog or "--debug" in words or (name in VERBOSE and any(VERBOSE[name].match(w) for w in words[prog:])):
         return False
     subcommand, flags = CREDENTIAL_FLAGS.get(name, (None, set()))
-    if subcommand is None or tuple(words[prog + 1:prog + 1 + len(subcommand)]) != subcommand:
+    if subcommand is None or tuple(words[prog + 1:prog + 1 + len(subcommand)]) != subcommand or "--" in words[prog:sub]:
         return False
-    return words[sub - 1] in flags or any(words[sub].startswith(f + "=") for f in flags if f.startswith("--"))
+    if words[sub - 1] in flags:
+        flag_at = sub - 1                  # -H "...$(...)"
+    elif any(words[sub].startswith(f + "=") for f in flags if f.startswith("--")):
+        flag_at = sub                      # --header="...$(...)"
+    else:
+        return False
+    before = words[flag_at - 1]            # the flag must stand where a flag goes, not as another option's value
+    return (flag_at - 1 <= prog + len(subcommand) or not before.startswith("-")
+            or bool(name in NO_VALUE and NO_VALUE[name].match(before)))   # (curl -H -H "$(...)": the first eats the second)
 
 
 def printed_substitution(cmd: str):
