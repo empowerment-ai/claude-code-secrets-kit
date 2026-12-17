@@ -8,8 +8,8 @@ vault. This blocks the common ways that happens:
   - reading a .env file with cat/head/grep/... (.env.example, .env.sample, .env.template are allowed)
   - `secret run -- env|printenv|set` and echo/printf of a $..._KEY/_TOKEN/_SECRET/_PASSWORD variable
   - `git commit --no-verify` / `-n` / `git -c core.hooksPath=... commit`, which skip the gitleaks pre-commit scan
-  - any of those inside $(...) or `...` when the value goes to echo/printf/eval/sh or runs as the command, and the
-    quoted body of sh -c '...' / eval '...' (security review, 2026-12-17)
+  - any of those inside $(...) or `...` unless the value goes into a variable, the next program's environment, or a
+    credential flag of a tool on the SILENT list (curl, gh, aws...), and the quoted body of sh -c '...' / eval '...'
 It's a guardrail for honest mistakes, not a sandbox: a determined command can get around a pattern list.
 Added 2026-12-17 (emp27). Fails open: any error lets the command run.
 """
@@ -40,25 +40,63 @@ def strip_single_quotes(cmd: str) -> str:
     return re.sub(r"'[^']*'", "''", cmd)
 
 
-# programs that show their arguments (or run them as code), so a key captured in $(...) and handed to them is printed
-SHOWS_ARGS = {"echo", "printf", "print", "cat", "tee", "eval", "exec", "sh", "bash", "zsh", "dash", "ksh", "logger",
-              "say", "printenv", "env", "xargs", "less", "more", "head", "tail", "jq", "python", "python3", "node", "perl"}
+# A key captured in $(...) may go into a variable (X=$(...), export X=$(...)), into the environment of the program
+# that runs next (KEY=$(...) node app.js), or as an argument to one of these tools, which take a credential and don't
+# print it. Anything else (echo, printf, eval, sh, node -e, a program we don't know) counts as printing it: a key in an
+# argument also shows up in `ps` and in error messages. (Allowlist since the security review of 2026-12-17.)
+SILENT = {"curl", "wget", "http", "https", "xh", "gh", "aws", "gcloud", "az", "vercel", "netlify", "stripe", "docker",
+          "podman", "kubectl", "helm", "fly", "flyctl", "heroku", "supabase", "wrangler", "secret"}
+VERBOSE = re.compile(r"^(?:-[a-zA-Z]*v[a-zA-Z]*|--verbose|--trace(?:-ascii)?|--debug)$")   # curl -v prints the header
+# words that run the command after them; the value is each one's options that take an argument
+WRAPPERS = {"command": set(), "builtin": set(), "nohup": set(), "time": {"-o", "-f"}, "exec": {"-a"},
+            "sudo": {"-u", "-g", "-C", "-h", "-p", "-U", "-r", "-t", "-D"}, "doas": {"-u", "-C"},
+            "env": {"-u", "-C", "-S", "-P"}, "nice": {"-n"}, "stdbuf": {"-i", "-o", "-e"}, "timeout": {"-s", "-k"},
+            "xargs": {"-I", "-n", "-P", "-L", "-s", "-d", "-E", "-a"}, "caffeinate": {"-t", "-w"}, "unbuffer": set()}
+DECLARE = {"export", "local", "readonly", "declare", "typeset"}
+ASSIGN = re.compile(r"[A-Za-z_]\w*\+?=")
 SUB = re.compile(r"\$\(([^()]*)\)|`([^`]*)`")
 QUOTED_SHELL = re.compile(r"\b(?:(?:ba|z|da|k)?sh\s+(?:-[a-zA-Z]+\s+)*-[a-zA-Z]*c[a-zA-Z]*|eval)\s+'([^']*)'")
+MARK = "\x00SUB\x00"
 
 
-def safe_capture(text: str, pos: int) -> bool:
-    """True when the substitution starting at pos stores its value (VAR=$(...)) or hands it to a program that
-    doesn't print it (curl -H "...$(...)"). False when it's the command itself or an argument to echo, eval, sh..."""
-    starts = [text.rfind(t, 0, pos) + len(t) for t in (";", "&&", "||", "\n", "|", "$(", "`", "(") if text.rfind(t, 0, pos) >= 0]
-    prefix = text[max(starts, default=0):pos]
-    if re.fullmatch(r"\s*(?:(?:export|local|readonly|declare(?:\s+-\w+)*)\s+)?(?:[A-Za-z_]\w*=\S*\s+)*"
-                    r"[A-Za-z_]\w*=[\"']?", prefix):
-        return True
-    words = [w for w in prefix.replace('"', " ").split() if not re.fullmatch(r"[A-Za-z_]\w*=\S*", w)]
-    if not words:
-        return False                  # $(...) as the command: the shell runs the key, and its error message prints it
-    return words[0].rsplit("/", 1)[-1] not in SHOWS_ARGS
+def program_of(words):
+    """Index of the word that names the program, after VAR=value words, wrappers (sudo, env, nohup...) and their
+    options; None when there is no program. Also says whether `env` was one of the wrappers."""
+    i, ran_env = 0, False
+    while i < len(words):
+        w = words[i]
+        if ASSIGN.match(w):
+            i += 1
+        elif w in WRAPPERS:
+            takes, ran_env, i = WRAPPERS[w], ran_env or w == "env", i + 1
+            while i < len(words) and (words[i].startswith("-") or (w in ("env", "sudo") and ASSIGN.match(words[i]))):
+                i += 2 if words[i] in takes else 1
+            if w == "timeout" and i < len(words):
+                i += 1                                    # its duration
+        else:
+            return i, ran_env
+    return None, ran_env
+
+
+def safe_capture(text: str, pos: int, end: int) -> bool:
+    """True when the substitution at text[pos:end] stores its value or hands it to a program that doesn't print it."""
+    seps = (";", "&&", "||", "\n", "|", "$(", "`")
+    start = max((text.rfind(t, 0, pos) + len(t) for t in seps if text.rfind(t, 0, pos) >= 0), default=0)
+    stop = min((i for i in (text.find(t, end) for t in (";", "&&", "||", "\n", "|", ")", "`")) if i >= 0), default=len(text))
+    words = [w.lstrip("({") for w in (text[start:pos] + MARK + text[end:stop]).replace('"', "").split()]
+    words = [w for w in words if w]
+    sub = next(i for i, w in enumerate(words) if MARK in w)
+    prog, ran_env = program_of(words)
+    if prog is None:
+        return not ran_env                 # X=$(...) is fine; `KEY=$(...) env` prints every variable
+    name = words[prog].rsplit("/", 1)[-1]
+    if name in DECLARE:                    # export X=$(...)
+        return sub > prog and bool(ASSIGN.match(words[sub]))
+    if sub < prog:                         # KEY=$(...) cmd: the key goes into cmd's environment
+        return name != "printenv" and not (name == "set" and prog == len(words) - 1)
+    if sub == prog:
+        return False                       # $(...) as the command: the shell runs the key, and its error prints it
+    return name in SILENT and not any(VERBOSE.match(w) for w in words[prog + 1:])
 
 
 def printed_substitution(cmd: str):
@@ -68,11 +106,11 @@ def printed_substitution(cmd: str):
         if not m:
             return None, cmd
         inner = m.group(1) if m.group(1) is not None else m.group(2)
-        if check(inner) and not safe_capture(cmd, m.start()):
-            return ("That hands a key from $(...) to a command that prints it (or runs it). Store it in a variable "
-                    "(X=$(...)) for a program that reads it, or use `secret run -e VAR=name -- <cmd>`."), cmd
+        if check(inner) and not safe_capture(cmd, m.start(), m.end()):
+            return ("That hands a key from $(...) to a command that prints it, runs it, or that the hook doesn't know. "
+                    "Store it in a variable for the program that reads it (KEY=$(...) my-tool), or use "
+                    "`secret run -e VAR=name -- <cmd>`."), cmd
         cmd = cmd[:m.start()] + "$SUB" + cmd[m.end():]
-
 
 def strip_substitutions(cmd: str) -> str:
     # a value captured by $(...) or `...` goes into a variable, not the transcript (printed_substitution checks first)

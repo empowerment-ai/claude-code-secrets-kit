@@ -57,32 +57,60 @@ def walk(root: pathlib.Path):
                 yield e
 
 
-# A repo's own .git/config can make git run a program: core.fsmonitor on almost any command, a textconv or external
-# diff during `git log -p`, a filter on checkout. A cloned repo's config is written by your git, but a repo copied or
-# unzipped from somewhere else brings its own. So every git call here overrides the ones that matter, and --history
-# skips a repo whose config sets the ones that can't be overridden (security review, 2026-12-17).
-GIT_SAFE = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "--no-optional-locks"]
-GIT_ENV = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0",
-           "GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "core.fsmonitor", "GIT_CONFIG_VALUE_0": "false",
-           "GIT_CONFIG_KEY_1": "core.hooksPath", "GIT_CONFIG_VALUE_1": "/dev/null"}
-RUNS_PROGRAMS = re.compile(r"^(?:core\.(?:fsmonitor|sshcommand|hookspath|pager)|diff\.external|diff\..+\.(?:textconv|command)"
-                           r"|filter\..+|include\.path|includeif\..+)$", re.I)
+# A repo's own git config can make git run a program: core.fsmonitor on almost any command, a textconv or external
+# diff during `git log -p`, a filter on checkout, a lazy fetch in a partial clone. A cloned repo's config is written by
+# your git, but a repo copied or unzipped from somewhere else brings its own. So every git call here (and gitleaks',
+# through the environment) overrides the keys that can be overridden, and --history scans a repo only when every key
+# in its own config is one on this list. Anything else skips it (security review, 2026-12-17).
+GIT_SAFE = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "log.showSignature=false",
+            "--no-optional-locks"]
+GIT_ENV = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1",
+           "GIT_CONFIG_COUNT": "3", "GIT_CONFIG_KEY_0": "core.fsmonitor", "GIT_CONFIG_VALUE_0": "false",
+           "GIT_CONFIG_KEY_1": "core.hooksPath", "GIT_CONFIG_VALUE_1": "/dev/null",
+           "GIT_CONFIG_KEY_2": "log.showSignature", "GIT_CONFIG_VALUE_2": "false"}
+PLAIN_SECTIONS = {"user", "branch", "color", "advice", "gc", "init", "pull", "push", "fetch", "rebase", "status", "tag",
+                  "column", "i18n", "pack", "index", "feature", "checkout", "clone", "maintenance"}
+PLAIN_KEYS = {
+    "core": {"repositoryformatversion", "filemode", "bare", "logallrefupdates", "ignorecase", "precomposeunicode",
+             "autocrlf", "safecrlf", "eol", "symlinks", "quotepath", "sparsecheckout", "sparsecheckoutcone",
+             "untrackedcache", "checkstat", "trustctime", "abbrev", "worktree", "commentchar", "whitespace",
+             "excludesfile", "attributesfile", "fsmonitor", "hookspath"},     # the last two are overridden
+    "diff": {"renames", "algorithm", "colormoved", "mnemonicprefix", "noprefix", "submodule", "indentheuristic",
+             "context", "renamelimit", "ignoresubmodules"},
+    "remote": {"url", "pushurl", "fetch", "push", "mirror", "tagopt", "prune", "skipdefaultupdate", "skipfetchall"},
+    "submodule": {"url", "active", "branch", "path", "shallow", "ignore", "fetchrecursesubmodules"},
+    "extensions": {"worktreeconfig", "objectformat", "refstorage", "preciousobjects"},
+    "commit": {"gpgsign", "template", "verbose", "cleanup", "status"},           # gpg runs on commit, never here
+    "lfs": {"repositoryformatversion", "url", "locksverify", "fetchexclude", "fetchinclude"},
+}
+
+
+def plain_key(name):
+    section, _, rest = name.lower().partition(".")
+    if section in PLAIN_SECTIONS:
+        return True
+    sub, _, key = rest.rpartition(".")
+    if section == "diff" and sub:          # diff.<driver>.* is a textconv or an external command
+        return False
+    return key in PLAIN_KEYS.get(section, ())
 
 
 def git(repo, *args):
     return subprocess.run(["git", *GIT_SAFE, "-C", str(repo), *args], capture_output=True, text=True, env=GIT_ENV)
 
 
-def config_runs_programs(repo):
-    """The keys in a repo's own config that can make git run a program (read as a file: nothing is executed)."""
-    gitdir = git(repo, "rev-parse", "--absolute-git-dir").stdout.strip()
-    cfg = pathlib.Path(gitdir) / "config" if gitdir else None
-    if not cfg or not cfg.is_file():
-        return []
-    names = subprocess.run(["git", "config", "--file", str(cfg), "--name-only", "--list"],
-                           capture_output=True, text=True, env=GIT_ENV).stdout.split()
-    return sorted({n for n in names if RUNS_PROGRAMS.match(n)})
-
+def untrusted_config(repo):
+    """The keys in the repo's own config (local and worktree files, includes not followed) that aren't on the plain
+    list, or None when git can't list them. Nothing in the repo runs: git only reads the files."""
+    names = set()
+    for scope in ("--local", "--worktree"):
+        r = git(repo, "config", scope, "--no-includes", "--null", "--name-only", "--list")
+        if r.returncode != 0:
+            if scope == "--worktree":
+                continue                   # no per-worktree config here (or an older git)
+            return None
+        names |= {n for n in r.stdout.split("\0") if n}
+    return sorted(n for n in names if not plain_key(n))
 
 def scan_transcripts(folder: pathlib.Path):
     files = sorted(folder.rglob("*.jsonl")) if folder.is_dir() else []
@@ -153,10 +181,14 @@ def main():
             return
         print("\nHistory scan (gitleaks, counts only):")
         for repo in sorted(risky_repos):
-            keys = config_runs_programs(repo)
+            keys = untrusted_config(repo)
+            if keys is None:
+                print(f"  {tilde(repo)}: skipped, git couldn't list its config")
+                continue
             if keys:
-                print(f"  {tilde(repo)}: skipped, its .git/config sets {', '.join(keys)}, which can make git run a "
-                      "program. Look at that config before you run git log in it.")
+                more = f" and {len(keys) - 3} more" if len(keys) > 3 else ""
+                print(f"  {tilde(repo)}: skipped, its git config sets {', '.join(keys[:3])}{more}, which could make "
+                      "git run a program. Look at that config before you run git log in it.")
                 continue
             with tempfile.TemporaryDirectory() as tmp:
                 report = pathlib.Path(tmp) / "report.json"  # gitleaks can't write its report to /dev/stdout

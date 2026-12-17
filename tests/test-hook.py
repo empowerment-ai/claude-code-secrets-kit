@@ -48,6 +48,19 @@ BLOCK = [
     "eval 'secret env'",
     'eval "$(secret get openai)"',
     "cat <(secret get openai)",
+    'command echo "$(secret get openai)"',
+    'nohup printf %s "$(secret get openai)"',
+    'sudo -u me echo "$(secret get openai)"',
+    'time echo $(secret get openai)',
+    'KEY="$(secret get openai)" printenv KEY',
+    'KEY="$(secret get openai)" env',
+    'env KEY="$(secret get openai)" env',
+    'node -e "console.log(process.argv[1])" "$(secret get openai)"',
+    "python3 -c 'import sys; print(sys.argv[1])' \"$(secret get openai)\"",
+    'curl -v -H "Authorization: Bearer $(secret get openai)" https://api.openai.com/v1/models',
+    'curl -sv -H "Authorization: Bearer $(secret get openai)" https://api.openai.com/v1/models',
+    'git commit -m "$(secret get openai)"',
+    'some-tool --key "$(secret get openai)"',
 ]
 ALLOW = [
     'git commit -m "fix the -n flag parsing"',
@@ -85,6 +98,11 @@ ALLOW = [
     "sh -c 'X=$(secret get openai) node app.js'",
     'TOKEN=$(gh auth token) gh api user',
     'export X="$(secret get openai)"',
+    'gh secret set OPENAI_API_KEY --body "$(secret get openai)"',
+    'env OPENAI_API_KEY="$(secret get openai)" npm test',
+    'KEY="$(secret get openai)" env node app.js',
+    'sudo -u me env KEY="$(secret get openai)" ./deploy.sh',
+    'nohup env KEY="$(secret get openai)" node worker.js',
     "",
 ]
 
