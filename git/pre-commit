@@ -1,0 +1,27 @@
+#!/bin/bash
+# Git pre-commit hook: refuse files that should never be committed, then scan the staged changes for secrets.
+# Install in one repo:   cp git/pre-commit .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit
+# Or for every repo:     see "Every repo at once" in the README.
+# Bypass once with `git commit --no-verify` only after you've checked the finding yourself.
+fail=0
+
+# 1. Files that hold secrets by design. Your .gitignore should cover them, but a `git add -f` or an old tracked
+#    copy gets past .gitignore. .env.example / .env.sample / .env.template are fine.
+blocked='(^|/)\.env($|\.(local|development|production|test|staging)(\.local)?$)|(^|/)\.claude/settings\.local\.json$|\.(pem|p12|pfx)$|(^|/)id_(rsa|ecdsa|ed25519)$'
+if git diff --cached --name-only --diff-filter=ACMR | grep -E "$blocked" >&2; then
+  echo "pre-commit: the files above hold secrets by design. Unstage them: git restore --staged <file>" >&2
+  fail=1
+fi
+
+# 2. What's inside the staged changes. gitleaks knows the formats of hundreds of key types.
+if command -v gitleaks >/dev/null 2>&1; then
+  if ! gitleaks git --pre-commit --staged --redact --no-banner --verbose >&2; then
+    echo "pre-commit: gitleaks found what looks like a secret (shown redacted above)." >&2
+    echo "  Real key? Unstage it, move it to your vault, and rotate it if it was ever pushed." >&2
+    echo "  False alarm? Add its Fingerprint line to .gitleaksignore in the repo root." >&2
+    fail=1
+  fi
+else
+  echo "pre-commit: gitleaks isn't installed, so the staged changes weren't scanned (brew install gitleaks)." >&2
+fi
+exit $fail
