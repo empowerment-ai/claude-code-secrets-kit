@@ -2,7 +2,7 @@
 
 Keep API keys out of your repos, and out of Claude Code's own files, when you build with Claude Code.
 
-This is the setup we use at Empowerment AI, cleaned up so you can use it too. It goes with our video on keeping secrets out of GitHub when you work with Claude Code (link coming).
+This is the setup we use at Empowerment AI, cleaned up so you can use it too. It goes with our video on keeping secrets out of GitHub when you work with Claude Code: https://youtu.be/QZuEJpPLzOA
 
 Everything here is small enough to read in a few minutes, and you should read it before you run it. That's a good habit for any security script you find on GitHub, this one included.
 
