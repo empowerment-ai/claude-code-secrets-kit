@@ -9,12 +9,13 @@ vault. This blocks the common ways that happens:
   - `secret run -- env|printenv|set` and echo/printf of a $..._KEY/_TOKEN/_SECRET/_PASSWORD variable
   - `git commit --no-verify` / `-n` / `git -c core.hooksPath=... commit`, which skip the gitleaks pre-commit scan
   - any of those inside $(...) or `...` unless the value goes into a variable, the next program's environment, or a
-    credential flag of a tool on the SILENT list (curl, gh, aws...), and the quoted body of sh -c '...' / eval '...'
+    credential flag (curl -H, gh secret set --body, docker login -p...), and the quoted body of sh -c '...' / eval '...'
 It's a guardrail for honest mistakes, not a sandbox: a determined command can get around a pattern list.
 Added 2026-12-17 (emp27). Fails open: any error lets the command run.
 """
 import json
 import re
+import shlex
 import sys
 
 PRINTERS = r"(?:cat|head|tail|less|more|bat|nl|strings|xxd|od|hexdump|tee|echo|printf|base64)"
@@ -41,12 +42,20 @@ def strip_single_quotes(cmd: str) -> str:
 
 
 # A key captured in $(...) may go into a variable (X=$(...), export X=$(...)), into the environment of the program
-# that runs next (KEY=$(...) node app.js), or as an argument to one of these tools, which take a credential and don't
-# print it. Anything else (echo, printf, eval, sh, node -e, a program we don't know) counts as printing it: a key in an
-# argument also shows up in `ps` and in error messages. (Allowlist since the security review of 2026-12-17.)
-SILENT = {"curl", "wget", "http", "https", "xh", "gh", "aws", "gcloud", "az", "vercel", "netlify", "stripe", "docker",
-          "podman", "kubectl", "helm", "fly", "flyctl", "heroku", "supabase", "wrangler", "secret"}
-VERBOSE = re.compile(r"^(?:-[a-zA-Z]*v[a-zA-Z]*|--verbose|--trace(?:-ascii)?|--debug)$")   # curl -v prints the header
+# that runs next (KEY=$(...) node app.js), or be the value of one of these credential flags, which send it without
+# printing it. Anything else (echo, printf, eval, sh, node -e, docker run, a tool we don't know) counts as printing it:
+# a key in an argument also shows up in `ps` and in error messages. (Security reviews of 2026-12-17.)
+# program: (subcommand words that must follow it, flags whose value may be the key)
+CREDENTIAL_FLAGS = {
+    "curl": ((), {"-H", "--header", "-u", "--user", "--oauth2-bearer"}),
+    "wget": ((), {"--header", "--password", "--http-password"}),
+    "gh": (("secret", "set"), {"-b", "--body"}),
+    "docker": (("login",), {"-p", "--password"}),
+    "podman": (("login",), {"-p", "--password"}),
+}
+# flags that make those tools print what they send
+VERBOSE = {"curl": re.compile(r"^(?:-[a-zA-Z]*v[a-zA-Z]*|--verbose|--trace.*|--libcurl.*)$"),
+           "wget": re.compile(r"^(?:-d|--debug)$")}
 # words that run the command after them; the value is each one's options that take an argument
 WRAPPERS = {"command": set(), "builtin": set(), "nohup": set(), "time": {"-o", "-f"}, "exec": {"-a"},
             "sudo": {"-u", "-g", "-C", "-h", "-p", "-U", "-r", "-t", "-D"}, "doas": {"-u", "-C"},
@@ -56,6 +65,9 @@ DECLARE = {"export", "local", "readonly", "declare", "typeset"}
 ASSIGN = re.compile(r"[A-Za-z_]\w*\+?=")
 SUB = re.compile(r"\$\(([^()]*)\)|`([^`]*)`")
 QUOTED_SHELL = re.compile(r"\b(?:(?:ba|z|da|k)?sh\s+(?:-[a-zA-Z]+\s+)*-[a-zA-Z]*c[a-zA-Z]*|eval)\s+'([^']*)'")
+# where a simple command starts and stops; a lone & (background) counts, the & in 2>&1 or &>file doesn't
+SEP_BEFORE = re.compile(r"&&|\|\||\|&|;|\n|\||\$\(|`|(?<![<>&0-9])&(?![>&])")
+SEP_AFTER = re.compile(r"&&|\|\||;|\n|\||\)|`|(?<![<>&0-9])&(?![>&])")
 MARK = "\x00SUB\x00"
 
 
@@ -78,13 +90,23 @@ def program_of(words):
     return None, ran_env
 
 
+def simple_command(text: str, pos: int, end: int):
+    """The words of the simple command holding the substitution text[pos:end], with the substitution as MARK.
+    None when the quoting can't be read (then the caller treats the key as printed)."""
+    start = max((m.end() for m in SEP_BEFORE.finditer(text, 0, pos)), default=0)
+    after = SEP_AFTER.search(text, end)
+    try:
+        words = shlex.split(text[start:pos] + MARK + text[end:after.start() if after else len(text)])
+    except ValueError:
+        return None
+    return [w.lstrip("({") for w in words if w.lstrip("({")]
+
+
 def safe_capture(text: str, pos: int, end: int) -> bool:
-    """True when the substitution at text[pos:end] stores its value or hands it to a program that doesn't print it."""
-    seps = (";", "&&", "||", "\n", "|", "$(", "`")
-    start = max((text.rfind(t, 0, pos) + len(t) for t in seps if text.rfind(t, 0, pos) >= 0), default=0)
-    stop = min((i for i in (text.find(t, end) for t in (";", "&&", "||", "\n", "|", ")", "`")) if i >= 0), default=len(text))
-    words = [w.lstrip("({") for w in (text[start:pos] + MARK + text[end:stop]).replace('"', "").split()]
-    words = [w for w in words if w]
+    """True when the substitution at text[pos:end] stores its value or hands it to a credential flag."""
+    words = simple_command(text, pos, end)
+    if not words or not any(MARK in w for w in words):
+        return False
     sub = next(i for i, w in enumerate(words) if MARK in w)
     prog, ran_env = program_of(words)
     if prog is None:
@@ -92,11 +114,14 @@ def safe_capture(text: str, pos: int, end: int) -> bool:
     name = words[prog].rsplit("/", 1)[-1]
     if name in DECLARE:                    # export X=$(...)
         return sub > prog and bool(ASSIGN.match(words[sub]))
-    if sub < prog:                         # KEY=$(...) cmd: the key goes into cmd's environment
-        return name != "printenv" and not (name == "set" and prog == len(words) - 1)
-    if sub == prog:
-        return False                       # $(...) as the command: the shell runs the key, and its error prints it
-    return name in SILENT and not any(VERBOSE.match(w) for w in words[prog + 1:])
+    if sub < prog:                         # KEY=$(...) cmd: the key goes into cmd's environment, unless cmd dumps it
+        return "printenv" not in words[prog:] and words[-1] not in ("env", "set", "export")
+    if sub == prog or "--debug" in words or (name in VERBOSE and any(VERBOSE[name].match(w) for w in words[prog:])):
+        return False
+    subcommand, flags = CREDENTIAL_FLAGS.get(name, (None, set()))
+    if subcommand is None or tuple(words[prog + 1:prog + 1 + len(subcommand)]) != subcommand:
+        return False
+    return words[sub - 1] in flags or any(words[sub].startswith(f + "=") for f in flags if f.startswith("--"))
 
 
 def printed_substitution(cmd: str):
